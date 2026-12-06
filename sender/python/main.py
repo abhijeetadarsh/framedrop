@@ -7,8 +7,8 @@ else:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Stream a file as a sequence of QR codes.")
-    parser.add_argument("--cli", metavar="FILE", help="stream in the terminal (Ctrl+C to exit)")
+    parser = argparse.ArgumentParser(description="Stream a file or folder as a sequence of QR codes.")
+    parser.add_argument("--cli", metavar="PATH", help="stream a file or zip a folder in the terminal (Ctrl+C to exit)")
     args = parser.parse_args()
     if args.cli is None:
         framedrop_sender.run_gui()

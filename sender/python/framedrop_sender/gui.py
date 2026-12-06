@@ -23,7 +23,14 @@ class ShotgunSenderApp:
         self.qr_version = None
         self.cycle_count = 0
 
-        tk.Button(root, text="Select File", command=self.select_file, height=2).pack(pady=10)
+        inputs = tk.Frame(root)
+        inputs.pack(pady=10)
+        tk.Button(
+            inputs, text="Select File", command=lambda: self.load_path(filedialog.askopenfilename())
+        ).pack(side="left")
+        tk.Button(
+            inputs, text="Select Folder", command=lambda: self.load_path(filedialog.askdirectory(mustexist=True))
+        ).pack(side="left")
         self.lbl_status = tk.Label(root, text="Waiting...", font=("Arial", 12))
         self.lbl_status.pack()
         self.qr_label = tk.Label(root)
@@ -57,8 +64,7 @@ class ShotgunSenderApp:
         print("\nExiting immediately...")
         os._exit(0)
 
-    def select_file(self):
-        path = filedialog.askopenfilename()
+    def load_path(self, path):
         if not path:
             return
 
