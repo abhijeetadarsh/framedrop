@@ -13,7 +13,9 @@ MAX_FPS = 30
 def zip_directory(directory):
     buffer = io.BytesIO()
     pending = [directory]
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+    with zipfile.ZipFile(
+        buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False
+    ) as archive:
         while pending:
             for entry in pending.pop().iterdir():
                 if entry.is_symlink():
