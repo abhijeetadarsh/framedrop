@@ -4,10 +4,9 @@ import sys
 import time
 from contextlib import contextmanager
 
-from .packets import MAX_FPS, packet_qr, prepare_file
+from .packets import GROUP_SIZE, MAX_FPS, packet_qr, prepare_file, recovery_frames
 
 QUIET_ZONE = 4
-GROUP_SIZE = 25
 
 
 def terminal_frame(qr):
@@ -98,20 +97,31 @@ def run_cli(path):
     output = sys.stdout
     group_count = (len(blocks) + GROUP_SIZE - 1) // GROUP_SIZE
     group = 0
+    cached_group = None
+    next_frame_at = 0.0
     try:
         with navigation_keys() as read_keys:
             output.write("\033[?1049h\033[?25l\033[2J")
             while True:
                 start = group * GROUP_SIZE
-                order = list(range(start, min(start + GROUP_SIZE, len(blocks))))
+                if cached_group != group:
+                    frames = blocks[start:start + GROUP_SIZE] + list(recovery_frames(blocks, group))
+                    rendered = {}
+                    cached_group = group
+                order = frames.copy()
                 random.shuffle(order)
                 status = f"Group {group + 1}/{group_count}  <- h/k | j/l ->"
-                for index in order:
+                for frame in order:
                     wait_for_terminal(output, max(width, len(status)), required_rows)
-                    output.write(terminal_frame(packet_qr(blocks[index], version)))
+                    if frame not in rendered:
+                        rendered[frame] = terminal_frame(packet_qr(frame, version))
+                    delay = next_frame_at - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                    output.write(rendered[frame])
                     output.write("\r\n" + status + "\033[K")
                     output.flush()
-                    time.sleep(1 / MAX_FPS)
+                    next_frame_at = time.monotonic() + 1 / MAX_FPS
                     selected = group
                     for key in read_keys():
                         if key in ("h", "k"):

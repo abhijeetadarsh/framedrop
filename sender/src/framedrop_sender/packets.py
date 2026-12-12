@@ -8,7 +8,48 @@ import segno
 
 # A version 26 QR at error level M holds 1059 bytes, including our 12-byte header and CRC.
 CHUNK_SIZE = 1047
-MAX_FPS = 10
+MAX_FPS = 20
+GROUP_SIZE = 40
+RECOVERY_COUNT = 10
+
+
+def _field_tables():
+    # GF(256) with primitive polynomial 0x11d.
+    powers = [1]
+    for _ in range(254):
+        value = powers[-1] << 1
+        powers.append(value ^ 0x11D if value & 256 else value)
+    logs = {value: index for index, value in enumerate(powers)}
+    return [
+        bytes(0 if value == 0 else powers[(logs[value] - logs[divisor]) % 255]
+              for value in range(256))
+        for divisor in range(1, 64)
+    ]
+
+
+_DIVISION = _field_tables()
+
+
+def packet(index, total, chunk):
+    # The top two bits of the total select the group format (01 = 40 data + 10 recovery).
+    content = struct.pack(">II", index, total | 0x40000000) + chunk
+    return content + struct.pack(">I", zlib.crc32(content))
+
+
+def recovery_frames(blocks, group):
+    start = group * GROUP_SIZE
+    chunks = [block[8:-4] for block in blocks[start:start + GROUP_SIZE]]
+    width = len(chunks[0])
+    for row in range(RECOVERY_COUNT):
+        parity = 0
+        for column, chunk in enumerate(chunks):
+            # Systematic Cauchy Reed–Solomon: coefficient 1 / (column XOR (GROUP_SIZE + row)).
+            divisor = column ^ (GROUP_SIZE + row)
+            scaled = chunk.translate(_DIVISION[divisor - 1]).ljust(width, b"\0")
+            parity ^= int.from_bytes(scaled, "big")
+        # High bit distinguishes recovery frames. Preserve the final chunk's exact length.
+        index = 0x80000000 | (group << 15) | (row << 11) | len(chunks[-1])
+        yield packet(index, len(blocks), parity.to_bytes(width, "big"))
 
 
 def zip_directory(directory):
@@ -46,7 +87,6 @@ def prepare_file(path):
         raw = path.read_bytes()
     payload = bytes([len(fname)]) + fname + raw
     full_data = struct.pack(">I", len(payload)) + payload
-    # Older receivers read only the declared payload and save the directory ZIP.
     if is_directory:
         full_data += b"FD-DIR"
     total = (len(full_data) + CHUNK_SIZE - 1) // CHUNK_SIZE
@@ -54,9 +94,7 @@ def prepare_file(path):
     for index in range(total):
         start = index * CHUNK_SIZE
         chunk = full_data[start:start + CHUNK_SIZE]
-        header = struct.pack(">II", index, total)
-        crc = struct.pack(">I", zlib.crc32(header + chunk) & 0xFFFFFFFF)
-        blocks.append(header + chunk + crc)
+        blocks.append(packet(index, total, chunk))
     version = segno.make(blocks[0], error="M", micro=False).version
     return blocks, version
 

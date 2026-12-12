@@ -53,8 +53,12 @@ class ReceiveFragment : Fragment() {
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var scanningPulse: View
 
+    private var decoder: RawQrAnalyzer? = null
     private lateinit var cameraExecutor: ExecutorService
     private val receivedChunks = HashMap<Int, ByteArray>()
+    private val recoveryRows = HashMap<Int, MutableMap<Int, ByteArray>>()
+    private val lastLengths = HashMap<Int, Int>()
+    private var activeGroupSize = 0
     private var totalBlocks = 0
     private lateinit var groupCounts: IntArray
     private var completedGroups = 0
@@ -135,9 +139,11 @@ class ReceiveFragment : Fragment() {
     }
 
     private fun startCamera() {
+        val owner = viewLifecycleOwner
         val cameraProviderFuture = ProcessCameraProvider.getInstance(requireContext())
 
         cameraProviderFuture.addListener({
+            if (owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED) return@addListener
             val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
 
             val preview = Preview.Builder().build().also {
@@ -156,11 +162,13 @@ class ReceiveFragment : Fragment() {
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also {
-                    it.setAnalyzer(cameraExecutor, RawQrAnalyzer(object : RawQrListener {
+                    val analyzer = RawQrAnalyzer(requireContext().filesDir, object : RawQrListener {
                         override fun onPacketReceived(rawData: ByteArray) {
                             handleIncomingPacket(rawData)
                         }
-                    }))
+                    })
+                    decoder = analyzer
+                    it.setAnalyzer(cameraExecutor, analyzer)
                 }
 
             try {
@@ -185,14 +193,39 @@ class ReceiveFragment : Fragment() {
         val buffer = ByteBuffer.wrap(rawData)
 
         val blockId = buffer.int
-        val total = buffer.int
+        val encodedTotal = buffer.int
+        val groupSize = when (encodedTotal ushr 30) {
+            0 -> 25
+            1 -> 40
+            2 -> 50
+            else -> return
+        }
+        val total = encodedTotal and 0x3fffffff
+        val rowBits = if (groupSize == 40) 4 else 3
+        val parityCount = if (groupSize == 40) 10 else 5
 
-        if (total !in 1..500000 || blockId !in 0 until total) return
+        if (total !in 1..500000) return
+        val recovery = blockId < 0
+        val group = if (recovery) (blockId and Int.MAX_VALUE) ushr (11 + rowBits) else blockId / groupSize
+        if (group > (total - 1) / groupSize) return
+        val start = group * groupSize
+        val size = minOf(groupSize, total - start)
+        val row = (blockId ushr 11) and ((1 shl rowBits) - 1)
+        val lastLength = blockId and 2047
+        if (recovery) {
+            if (row >= parityCount || lastLength !in 1..GroupRecovery.WIDTH) return
+            if (start + size < total && lastLength != GroupRecovery.WIDTH) return
+            val width = if (size == 1) lastLength else GroupRecovery.WIDTH
+            if (rawData.size != 8 + width) return
+        } else if (blockId >= total) return
 
-        if (total != totalBlocks) {
+        if (total != totalBlocks || groupSize != activeGroupSize) {
             receivedChunks.clear()
+            recoveryRows.clear()
+            lastLengths.clear()
+            activeGroupSize = groupSize
             totalBlocks = total
-            groupCounts = IntArray((total + GROUP_SIZE - 1) / GROUP_SIZE)
+            groupCounts = IntArray((total + groupSize - 1) / groupSize)
             completedGroups = 0
             currentGroup = -1
             isFinished = false
@@ -217,18 +250,42 @@ class ReceiveFragment : Fragment() {
             timerHandler.post(timerRunnable)
         }
 
-        val group = blockId / GROUP_SIZE
-        val size = minOf(GROUP_SIZE, total - group * GROUP_SIZE)
-        val newChunk = !receivedChunks.containsKey(blockId)
-        if (!newChunk && group == currentGroup) return
-        currentGroup = group
-        if (newChunk) {
-            receivedChunks[blockId] = rawData.copyOfRange(8, rawData.size)
-            groupCounts[group]++
+        val previousCount = groupCounts[group]
+        if (previousCount < size) {
+            if (recovery) {
+                val rows = recoveryRows.getOrPut(group) { HashMap() }
+                if (row !in rows && (lastLengths[group] ?: lastLength) == lastLength) {
+                    rows[row] = rawData.copyOfRange(8, rawData.size)
+                    lastLengths[group] = lastLength
+                }
+            } else if (blockId !in receivedChunks) {
+                receivedChunks[blockId] = rawData.copyOfRange(8, rawData.size)
+            }
+            val dataCount = (start until start + size).count { it in receivedChunks }
+            val rows = recoveryRows[group].orEmpty()
+            var count = dataCount
+            if (rows.isNotEmpty()) {
+                val tail = lastLengths.getValue(group)
+                val compatible = (0 until size).all { column ->
+                    val chunk = receivedChunks[start + column]
+                    chunk == null || chunk.size == (if (column == size - 1) tail else GroupRecovery.WIDTH)
+                }
+                if (compatible) {
+                    count = minOf(size, dataCount + rows.size)
+                    if (count == size) GroupRecovery.restore(start, size, tail, receivedChunks, rows, groupSize)
+                }
+            }
+            groupCounts[group] = count
         }
         val count = groupCounts[group]
-        val justCompleted = newChunk && count == size
-        if (justCompleted) completedGroups++
+        if (count == previousCount && group == currentGroup) return
+        currentGroup = group
+        val justCompleted = previousCount < size && count == size
+        if (justCompleted) {
+            completedGroups++
+            recoveryRows.remove(group)
+            lastLengths.remove(group)
+        }
 
         activity?.runOnUiThread {
             fileNameText.text = getString(R.string.group_chunk_progress, group + 1, count, size)
@@ -248,7 +305,7 @@ class ReceiveFragment : Fragment() {
         var start = -1
         for (group in 0..groupCounts.size) {
             val incomplete = group < groupCounts.size &&
-                groupCounts[group] < minOf(GROUP_SIZE, totalBlocks - group * GROUP_SIZE)
+                groupCounts[group] < minOf(activeGroupSize, totalBlocks - group * activeGroupSize)
             if (incomplete && start == -1) start = group
             if (!incomplete && start >= 0) {
                 ranges.add(if (start + 1 == group) group.toString() else "${start + 1}–$group")
@@ -358,12 +415,13 @@ class ReceiveFragment : Fragment() {
         super.onDestroyView()
         // Clear keep screen on flag
         requireActivity().window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        decoder?.close()
+        decoder = null
         cameraExecutor.shutdown()
         timerHandler.removeCallbacks(timerRunnable)
     }
 
     companion object {
-        private const val GROUP_SIZE = 25
         private const val REQUEST_CODE_PERMISSIONS = 10
     }
 }

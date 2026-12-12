@@ -1,68 +1,75 @@
 package com.example.framedrop
 
-import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock.elapsedRealtimeNanos
+import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
+import zxingcpp.BarcodeReader
+import java.io.File
 import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.zip.CRC32
 
 interface RawQrListener {
-    // We only pass the valid bytes. No parsing here.
     fun onPacketReceived(rawData: ByteArray)
 }
 
-class RawQrAnalyzer(private val listener: RawQrListener) : ImageAnalysis.Analyzer {
+class RawQrAnalyzer(private val logDirectory: File, private val listener: RawQrListener) : ImageAnalysis.Analyzer {
+    private val reader = BarcodeReader(BarcodeReader.Options(
+        formats = setOf(BarcodeReader.Format.QR_CODE),
+        maxNumberOfSymbols = 1
+    ))
+    private val main = Handler(Looper.getMainLooper())
+    private val session = UUID.randomUUID().toString()
+    private var sequence = 0L
+    @Volatile private var closed = false
 
-    private val scanner = BarcodeScanning.getClient(
-        BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-    )
-
-    @SuppressLint("UnsafeOptInUsageError")
-    override fun analyze(imageProxy: ImageProxy) {
-        val mediaImage = imageProxy.image
-        if (mediaImage != null) {
-            val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-
-            scanner.process(image)
-                .addOnSuccessListener { barcodes ->
-                    for (barcode in barcodes) {
-                        barcode.rawBytes?.let { rawData ->
-                            processRawData(rawData)
-                        }
-                    }
+    // CameraX supplies the newest available image on its single analysis executor.
+    override fun analyze(proxy: ImageProxy) {
+        if (closed) {
+            proxy.close()
+            return
+        }
+        val prefix = "$session,${++sequence},${proxy.imageInfo.timestamp}"
+        val start = elapsedRealtimeNanos()
+        var result = "decode_error"
+        val packets = mutableListOf<ByteArray>()
+        try {
+            val codes = reader.read(proxy)
+            for (code in codes) {
+                val data = code.bytes ?: continue
+                if (data.size < 12) continue
+                val length = data.size - 4
+                val crc = CRC32().apply { update(data, 0, length) }
+                if (crc.value.toInt() == ByteBuffer.wrap(data, length, 4).int) {
+                    packets.add(data.copyOf(length))
                 }
-                .addOnCompleteListener {
-                    imageProxy.close()
-                }
-        } else {
-            imageProxy.close()
+            }
+            result = when {
+                packets.isNotEmpty() -> "valid"
+                codes.isEmpty() -> "no_qr"
+                else -> "invalid_packet"
+            }
+        } catch (e: Exception) {
+            Log.w("FrameDrop", "QR decode failed", e)
+        } finally {
+            val done = elapsedRealtimeNanos()
+            proxy.close()
+            main.post {
+                val callback = elapsedRealtimeNanos()
+                if (!closed) packets.forEach(listener::onPacketReceived)
+                val handled = elapsedRealtimeNanos()
+                val ids = packets.joinToString("|") { ByteBuffer.wrap(it).int.toString() }
+                FrameTimingLog.append(logDirectory, listOf(prefix, start, done,
+                    (done - start) / 1000, (callback - done) / 1000,
+                    (handled - callback) / 1000, result, ids).joinToString(","))
+            }
         }
     }
 
-    private fun processRawData(data: ByteArray) {
-        // Minimum size: 8 bytes Header + 4 bytes CRC = 12 bytes
-        if (data.size < 12) return
-
-        // 1. Separate Data (Everything) from CRC (Last 4 bytes)
-        val content = data.copyOfRange(0, data.size - 4)
-        val remoteCrcBytes = data.copyOfRange(data.size - 4, data.size)
-
-        val remoteCrc = ByteBuffer.wrap(remoteCrcBytes).int.toLong() and 0xFFFFFFFF
-
-        // 2. Calculate Local CRC
-        val crc32 = CRC32()
-        crc32.update(content)
-        val localCrc = crc32.value
-
-        // 3. If Valid, send the CONTENT (Header + Body) to Activity
-        if (localCrc == remoteCrc) {
-            listener.onPacketReceived(content)
-        }
+    fun close() {
+        closed = true
     }
 }

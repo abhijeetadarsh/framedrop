@@ -7,7 +7,7 @@ cd receiver
 ./gradlew :app:assembleDebug
 ```
 
-The debug APK is written to `receiver/app/build/outputs/apk/debug/app-debug.apk`. The project includes a Gradle 8.13 wrapper. The first build needs internet access to download Gradle and the app dependencies.
+The debug APK is written to `receiver/app/build/outputs/apk/debug/app-debug.apk`. The project includes a Gradle 9.6.0 wrapper. The first build needs internet access to download Gradle and the app dependencies.
 
 ## Set up the Android SDK on Linux
 
@@ -28,7 +28,7 @@ bsdtar -xf ~/Downloads/commandlinetools-linux-*_latest.zip \
 sdkmanager --sdk_root="$ANDROID_HOME" --licenses
 ```
 
-Review and accept the licenses when prompted. The Android Gradle Plugin can then download Android SDK Platform 36 and Build Tools 35.0.0 into `ANDROID_HOME` during the build.
+Review and accept the licenses when prompted. The Android Gradle Plugin can then download Android SDK Platform 37 and Build Tools 36.0.0 into `ANDROID_HOME` during the build.
 
 ## Install on a phone
 
