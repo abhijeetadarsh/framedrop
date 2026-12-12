@@ -14,7 +14,7 @@ class BinaryQrTest {
         val assets = InstrumentationRegistry.getInstrumentation().context.assets
         val bitmap = assets.open("binary-packet.png").use { BitmapFactory.decodeStream(it) }
         val content = ByteBuffer.allocate(8 + 1047)
-            .putInt(7).putInt(0x40000000 or 40).put(ByteArray(1047) { it.toByte() }).array()
+            .putInt(7).putInt(0xC0000000.toInt() or 40).put(ByteArray(1047) { it.toByte() }).array()
         val crc = CRC32().apply { update(content) }
         val expected = ByteBuffer.allocate(content.size + 4).put(content).putInt(crc.value.toInt()).array()
         val reader = BarcodeReader(BarcodeReader.Options(formats = setOf(BarcodeReader.Format.QR_CODE)))

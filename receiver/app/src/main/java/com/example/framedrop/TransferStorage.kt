@@ -4,6 +4,8 @@ import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -14,8 +16,18 @@ import java.util.zip.ZipFile
 internal object TransferStorage {
     private val directoryMarker = "FD-DIR".toByteArray(Charsets.US_ASCII)
 
-    fun save(input: InputStream, length: Long, root: File, cache: File, started: Long): File {
-        val data = DataInputStream(input.buffered())
+    class ChecksumMismatch : IOException("Transfer SHA-256 mismatch")
+
+    fun save(input: InputStream, length: Long, root: File, cache: File, started: Long,
+             checksumRequired: Boolean = false): File {
+        val source = DataInputStream(input.buffered())
+        val digest = if (checksumRequired) MessageDigest.getInstance("SHA-256") else null
+        val expected = ByteArray(digest?.digestLength ?: 0)
+        source.readFully(expected)
+        val data = if (digest == null) source else DataInputStream(DigestInputStream(source, digest))
+        fun verify() {
+            if (digest != null && !MessageDigest.isEqual(expected, digest.digest())) throw ChecksumMismatch()
+        }
         val payloadSize = data.readInt()
         val nameSize = data.readUnsignedByte()
         require(nameSize > 0 && payloadSize >= 1 + nameSize)
@@ -24,7 +36,7 @@ internal object TransferStorage {
         val name = nameBytes.toString(Charsets.UTF_8)
         require(safeComponent(name))
 
-        val trailerSize = length - 4 - payloadSize
+        val trailerSize = length - expected.size - 4 - payloadSize
         require(trailerSize == 0L || trailerSize == directoryMarker.size.toLong())
         val isDirectory = trailerSize > 0
         val outputName = if (isDirectory) name.removeSuffix(".zip") else name
@@ -58,13 +70,17 @@ internal object TransferStorage {
                     val marker = ByteArray(directoryMarker.size)
                     data.readFully(marker)
                     require(marker.contentEquals(directoryMarker))
+                    verify()
                     extract(archive, target)
                 } finally {
                     archive.delete()
                 }
             } else {
-                val written = target.outputStream().use { data.copyTo(it) }
+                val staged = File.createTempFile(".receiving-", ".tmp", session)
+                val written = staged.outputStream().use { data.copyTo(it) }
                 require(written == (payloadSize - 1 - nameSize).toLong())
+                verify()
+                check(staged.renameTo(target)) { "Cannot publish received file" }
             }
             return target
         } catch (e: Exception) {

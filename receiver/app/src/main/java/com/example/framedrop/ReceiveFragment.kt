@@ -58,6 +58,7 @@ class ReceiveFragment : Fragment() {
     private val receivedChunks = HashMap<Int, ByteArray>()
     private val recoveryRows = HashMap<Int, MutableMap<Int, ByteArray>>()
     private val lastLengths = HashMap<Int, Int>()
+    private var checksumRequired = false
     private var activeGroupSize = 0
     private var totalBlocks = 0
     private lateinit var groupCounts: IntArray
@@ -194,9 +195,11 @@ class ReceiveFragment : Fragment() {
 
         val blockId = buffer.int
         val encodedTotal = buffer.int
-        val groupSize = when (encodedTotal ushr 30) {
+        val format = encodedTotal ushr 30
+        val hasChecksum = format == 3
+        val groupSize = when (format) {
             0 -> 25
-            1 -> 40
+            1, 3 -> 40
             2 -> 50
             else -> return
         }
@@ -219,10 +222,11 @@ class ReceiveFragment : Fragment() {
             if (rawData.size != 8 + width) return
         } else if (blockId >= total) return
 
-        if (total != totalBlocks || groupSize != activeGroupSize) {
+        if (total != totalBlocks || groupSize != activeGroupSize || hasChecksum != checksumRequired) {
             receivedChunks.clear()
             recoveryRows.clear()
             lastLengths.clear()
+            checksumRequired = hasChecksum
             activeGroupSize = groupSize
             totalBlocks = total
             groupCounts = IntArray((total + groupSize - 1) / groupSize)
@@ -327,7 +331,8 @@ class ReceiveFragment : Fragment() {
         val chunks = List(totalBlocks) { receivedChunks.getValue(it) }
         receivedChunks.clear()
         val started = startTime
-        statusText.text = "Saving transfer…"
+        val verify = checksumRequired
+        statusText.text = if (verify) "Verifying transfer…" else "Saving transfer…"
         cameraExecutor.execute {
             try {
                 val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -339,7 +344,7 @@ class ReceiveFragment : Fragment() {
                 }
                 val length = chunks.sumOf { it.size.toLong() }
                 val saved = SequenceInputStream(inputs).use {
-                    TransferStorage.save(it, length, root, host.cacheDir, started)
+                    TransferStorage.save(it, length, root, host.cacheDir, started, verify)
                 }
                 val sizeMb = length / 1024.0 / 1024.0
                 val sizeStr = if (sizeMb < 1) "${length / 1024} KB" else String.format("%.1f MB", sizeMb)
@@ -347,7 +352,7 @@ class ReceiveFragment : Fragment() {
                 host.runOnUiThread {
                     saveToHistory(prefs, relativePath, String.format("%.1fs", finalTime), sizeStr)
                     if (view !== screen) return@runOnUiThread
-                    statusText.text = "Transfer complete!"
+                    statusText.text = if (verify) "Transfer verified!" else "Transfer complete (legacy)"
                     fileNameText.text = saved.name
                     Toast.makeText(host, "Saved to FrameDrop Received/$relativePath", Toast.LENGTH_LONG).show()
                     screen.postDelayed({
@@ -357,7 +362,9 @@ class ReceiveFragment : Fragment() {
             } catch (e: Exception) {
                 Log.e("Save", "Error saving transfer", e)
                 host.runOnUiThread {
-                    if (view === screen) statusText.text = "Couldn’t save transfer"
+                    if (view === screen) statusText.text = if (e is TransferStorage.ChecksumMismatch) {
+                        "SHA-256 checksum mismatch. Please resend the transfer."
+                    } else "Couldn’t save transfer"
                 }
             }
         }

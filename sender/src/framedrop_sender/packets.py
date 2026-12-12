@@ -1,3 +1,4 @@
+import hashlib
 import io
 import struct
 import zipfile
@@ -31,8 +32,8 @@ _DIVISION = _field_tables()
 
 
 def packet(index, total, chunk):
-    # The top two bits of the total select the group format (01 = 40 data + 10 recovery).
-    content = struct.pack(">II", index, total | 0x40000000) + chunk
+    # The top two bits of the total select the group format (11 = 40 data + 10 recovery, with a required SHA-256 digest).
+    content = struct.pack(">II", index, total | 0xC0000000) + chunk
     return content + struct.pack(">I", zlib.crc32(content))
 
 
@@ -89,6 +90,8 @@ def prepare_file(path):
     full_data = struct.pack(">I", len(payload)) + payload
     if is_directory:
         full_data += b"FD-DIR"
+    # Hash the complete envelope, including the filename and directory marker.
+    full_data = hashlib.sha256(full_data).digest() + full_data
     total = (len(full_data) + CHUNK_SIZE - 1) // CHUNK_SIZE
     blocks = []
     for index in range(total):
