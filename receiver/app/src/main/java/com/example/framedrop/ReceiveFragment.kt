@@ -1,20 +1,26 @@
 package com.example.framedrop
 
 import android.Manifest
+import android.content.SharedPreferences
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.util.Log
+import android.util.Size
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ImageButton
-import android.widget.ImageView
+import android.text.method.ScrollingMovementMethod
 import android.widget.TextView
 import android.widget.Toast
 import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
@@ -26,8 +32,11 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+import java.io.ByteArrayInputStream
+import java.io.SequenceInputStream
 import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.Enumeration
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -40,13 +49,16 @@ class ReceiveFragment : Fragment() {
     private lateinit var progressCard: MaterialCardView
     private lateinit var fileNameText: TextView
     private lateinit var progressText: TextView
-    private lateinit var progressPercent: TextView
+    private lateinit var incompleteGroups: TextView
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var scanningPulse: View
 
     private lateinit var cameraExecutor: ExecutorService
     private val receivedChunks = HashMap<Int, ByteArray>()
     private var totalBlocks = 0
+    private lateinit var groupCounts: IntArray
+    private var completedGroups = 0
+    private var currentGroup = -1
     private var isFinished = false
     private var startTime: Long = 0
     private var isTimerRunning = false
@@ -81,7 +93,8 @@ class ReceiveFragment : Fragment() {
         progressCard = view.findViewById(R.id.progressCard)
         fileNameText = view.findViewById(R.id.fileNameText)
         progressText = view.findViewById(R.id.progressText)
-        progressPercent = view.findViewById(R.id.progressPercent)
+        incompleteGroups = view.findViewById(R.id.incompleteGroups)
+        incompleteGroups.movementMethod = ScrollingMovementMethod.getInstance()
         progressBar = view.findViewById(R.id.progressBar)
         scanningPulse = view.findViewById(R.id.scanningPulse)
 
@@ -100,7 +113,7 @@ class ReceiveFragment : Fragment() {
         if (allPermissionsGranted()) {
             startCamera()
         } else {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CODE_PERMISSIONS)
+            requestPermissions(requiredPermissions(), REQUEST_CODE_PERMISSIONS)
         }
     }
 
@@ -132,6 +145,14 @@ class ReceiveFragment : Fragment() {
             }
 
             val imageAnalyzer = ImageAnalysis.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                        )
+                        .build()
+                )
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also {
@@ -166,26 +187,27 @@ class ReceiveFragment : Fragment() {
         val blockId = buffer.int
         val total = buffer.int
 
-        if (total < 0 || total > 500000) return
+        if (total !in 1..500000 || blockId !in 0 until total) return
 
         if (total != totalBlocks) {
             receivedChunks.clear()
             totalBlocks = total
+            groupCounts = IntArray((total + GROUP_SIZE - 1) / GROUP_SIZE)
+            completedGroups = 0
+            currentGroup = -1
             isFinished = false
 
             isTimerRunning = false
             timerHandler.removeCallbacks(timerRunnable)
 
             activity?.runOnUiThread {
-                progressBar.max = total
+                progressBar.max = groupCounts.size
                 progressBar.progress = 0
                 progressCard.visibility = View.VISIBLE
                 timerText.visibility = View.VISIBLE
                 timerText.text = "0.0s"
                 statusText.text = "Receiving file..."
-                fileNameText.text = "Receiving..."
-                progressText.text = "0 / $total"
-                progressPercent.text = "0%"
+                showIncompleteGroups()
             }
         }
 
@@ -195,23 +217,46 @@ class ReceiveFragment : Fragment() {
             timerHandler.post(timerRunnable)
         }
 
-        if (!receivedChunks.containsKey(blockId)) {
-            val payload = rawData.copyOfRange(8, rawData.size)
-            receivedChunks[blockId] = payload
+        val group = blockId / GROUP_SIZE
+        val size = minOf(GROUP_SIZE, total - group * GROUP_SIZE)
+        val newChunk = !receivedChunks.containsKey(blockId)
+        if (!newChunk && group == currentGroup) return
+        currentGroup = group
+        if (newChunk) {
+            receivedChunks[blockId] = rawData.copyOfRange(8, rawData.size)
+            groupCounts[group]++
+        }
+        val count = groupCounts[group]
+        val justCompleted = newChunk && count == size
+        if (justCompleted) completedGroups++
 
-            activity?.runOnUiThread {
-                val progress = receivedChunks.size
-                progressBar.progress = progress
-                progressText.text = "$progress / $totalBlocks"
-                val percent = (progress * 100 / totalBlocks)
-                progressPercent.text = "$percent%"
-            }
+        activity?.runOnUiThread {
+            fileNameText.text = getString(R.string.group_chunk_progress, group + 1, count, size)
+            progressText.text = getString(R.string.groups_complete, completedGroups, groupCounts.size)
+            progressBar.progress = completedGroups
+            if (justCompleted) showIncompleteGroups()
+        }
 
-            if (receivedChunks.size == totalBlocks) {
-                isFinished = true
-                stopTimerAndSave()
+        if (receivedChunks.size == totalBlocks) {
+            isFinished = true
+            stopTimerAndSave()
+        }
+    }
+
+    private fun showIncompleteGroups() {
+        val ranges = mutableListOf<String>()
+        var start = -1
+        for (group in 0..groupCounts.size) {
+            val incomplete = group < groupCounts.size &&
+                groupCounts[group] < minOf(GROUP_SIZE, totalBlocks - group * GROUP_SIZE)
+            if (incomplete && start == -1) start = group
+            if (!incomplete && start >= 0) {
+                ranges.add(if (start + 1 == group) group.toString() else "${start + 1}–$group")
+                start = -1
             }
         }
+        incompleteGroups.visibility = if (ranges.isEmpty()) View.GONE else View.VISIBLE
+        incompleteGroups.text = getString(R.string.incomplete_groups, ranges.joinToString(", "))
     }
 
     private fun stopTimerAndSave() {
@@ -219,70 +264,49 @@ class ReceiveFragment : Fragment() {
         timerHandler.removeCallbacks(timerRunnable)
         val finalTime = (System.currentTimeMillis() - startTime) / 1000.0
 
-        try {
-            val sortedMap = receivedChunks.toSortedMap()
-            val bos = java.io.ByteArrayOutputStream()
-            for (bytes in sortedMap.values) {
-                bos.write(bytes)
-            }
-            val fullData = bos.toByteArray()
-
-            val buffer = ByteBuffer.wrap(fullData)
-            val trueSize = buffer.int
-            val content = fullData.copyOfRange(4, 4 + trueSize)
-
-            val nameLen = content[0].toInt() and 0xFF
-            val originalName = String(content, 1, nameLen, Charsets.UTF_8)
-            val finalData = content.copyOfRange(1 + nameLen, content.size)
-
-            // Create FrameDrop Received folder in Downloads
-            val downloadsPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val frameDropFolder = File(downloadsPath, "FrameDrop Received")
-
-            // Create directory if it doesn't exist
-            if (!frameDropFolder.exists()) {
-                frameDropFolder.mkdirs()
-            }
-
-            var file = File(frameDropFolder, originalName)
-            var counter = 1
-
-            val nameNoExt = if (originalName.contains(".")) originalName.substringBeforeLast(".") else originalName
-            val ext = if (originalName.contains(".")) "." + originalName.substringAfterLast(".") else ""
-
-            while (file.exists()) {
-                file = File(frameDropFolder, "$nameNoExt($counter)$ext")
-                counter++
-            }
-
-            FileOutputStream(file).use { it.write(finalData) }
-
-            activity?.runOnUiThread {
-                statusText.text = "Transfer complete!"
-                fileNameText.text = file.name
-
-                val sizeMb = finalData.size / 1024.0 / 1024.0
-                val sizeStr = if (sizeMb < 1) "${finalData.size / 1024} KB" else String.format("%.1f MB", sizeMb)
-
-                saveToHistory(file.name, String.format("%.1fs", finalTime), sizeStr)
-
-                Toast.makeText(requireContext(), "File saved to FrameDrop Received", Toast.LENGTH_SHORT).show()
-
-                // Navigate back after 2 seconds
-                view?.postDelayed({
-                    findNavController().navigateUp()
-                }, 2000)
-            }
-        } catch (e: Exception) {
-            Log.e("Save", "Error saving file", e)
-            activity?.runOnUiThread {
-                Toast.makeText(requireContext(), "Error saving file", Toast.LENGTH_SHORT).show()
+        val host = activity ?: return
+        val screen = view ?: return
+        val prefs = host.getPreferences(Context.MODE_PRIVATE)
+        val chunks = List(totalBlocks) { receivedChunks.getValue(it) }
+        receivedChunks.clear()
+        val started = startTime
+        statusText.text = "Saving transfer…"
+        cameraExecutor.execute {
+            try {
+                val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val root = File(downloads, "FrameDrop Received")
+                val streams = Collections.enumeration(chunks)
+                val inputs = object : Enumeration<ByteArrayInputStream> {
+                    override fun hasMoreElements() = streams.hasMoreElements()
+                    override fun nextElement() = ByteArrayInputStream(streams.nextElement())
+                }
+                val length = chunks.sumOf { it.size.toLong() }
+                val saved = SequenceInputStream(inputs).use {
+                    TransferStorage.save(it, length, root, host.cacheDir, started)
+                }
+                val sizeMb = length / 1024.0 / 1024.0
+                val sizeStr = if (sizeMb < 1) "${length / 1024} KB" else String.format("%.1f MB", sizeMb)
+                val relativePath = saved.relativeTo(root).path
+                host.runOnUiThread {
+                    saveToHistory(prefs, relativePath, String.format("%.1fs", finalTime), sizeStr)
+                    if (view !== screen) return@runOnUiThread
+                    statusText.text = "Transfer complete!"
+                    fileNameText.text = saved.name
+                    Toast.makeText(host, "Saved to FrameDrop Received/$relativePath", Toast.LENGTH_LONG).show()
+                    screen.postDelayed({
+                        if (view === screen) findNavController().navigateUp()
+                    }, 2000)
+                }
+            } catch (e: Exception) {
+                Log.e("Save", "Error saving transfer", e)
+                host.runOnUiThread {
+                    if (view === screen) statusText.text = "Couldn’t save transfer"
+                }
             }
         }
     }
 
-    private fun saveToHistory(fileName: String, timeTaken: String, size: String) {
-        val sharedPref = requireActivity().getPreferences(Context.MODE_PRIVATE)
+    private fun saveToHistory(sharedPref: SharedPreferences, fileName: String, timeTaken: String, size: String) {
         val editor = sharedPref.edit()
 
         val jsonString = sharedPref.getString("history_data", null)
@@ -305,7 +329,13 @@ class ReceiveFragment : Fragment() {
         editor.apply()
     }
 
-    private fun allPermissionsGranted() = arrayOf(Manifest.permission.CAMERA).all {
+    private fun requiredPermissions() = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+        arrayOf(Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    } else {
+        arrayOf(Manifest.permission.CAMERA)
+    }
+
+    private fun allPermissionsGranted() = requiredPermissions().all {
         ContextCompat.checkSelfPermission(requireContext(), it) == PackageManager.PERMISSION_GRANTED
     }
 
@@ -318,7 +348,7 @@ class ReceiveFragment : Fragment() {
             if (allPermissionsGranted()) {
                 startCamera()
             } else {
-                Toast.makeText(requireContext(), "Camera permission required", Toast.LENGTH_SHORT).show()
+                Toast.makeText(requireContext(), "Receive permissions required", Toast.LENGTH_SHORT).show()
                 findNavController().navigateUp()
             }
         }
@@ -333,6 +363,7 @@ class ReceiveFragment : Fragment() {
     }
 
     companion object {
+        private const val GROUP_SIZE = 25
         private const val REQUEST_CODE_PERMISSIONS = 10
     }
 }

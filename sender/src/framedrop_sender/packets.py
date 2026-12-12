@@ -6,8 +6,9 @@ from pathlib import Path
 
 import segno
 
-CHUNK_SIZE = 400
-MAX_FPS = 30
+# A version 26 QR at error level M holds 1059 bytes, including our 12-byte header and CRC.
+CHUNK_SIZE = 1047
+MAX_FPS = 10
 
 
 def zip_directory(directory):
@@ -31,7 +32,8 @@ def zip_directory(directory):
 
 def prepare_file(path):
     path = Path(path)
-    if path.is_dir():
+    is_directory = path.is_dir()
+    if is_directory:
         name = path.name
         if name in ("", ".."):
             name = path.resolve().name or "archive"
@@ -44,6 +46,9 @@ def prepare_file(path):
         raw = path.read_bytes()
     payload = bytes([len(fname)]) + fname + raw
     full_data = struct.pack(">I", len(payload)) + payload
+    # Older receivers read only the declared payload and save the directory ZIP.
+    if is_directory:
+        full_data += b"FD-DIR"
     total = (len(full_data) + CHUNK_SIZE - 1) // CHUNK_SIZE
     blocks = []
     for index in range(total):

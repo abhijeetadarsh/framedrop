@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">FrameDrop</string>
+    <string name="app_version_label">%1$s v%2$s</string>
+    <string name="group_chunk_progress">Group %1$d · %2$d/%3$d chunks</string>
+    <string name="groups_complete">%1$d of %2$d groups complete</string>
+    <string name="incomplete_groups">Incomplete groups: %1$s</string>
 </resources>
